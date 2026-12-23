@@ -1,164 +1,190 @@
 const express = require('express');
 const router = express.Router();
+const mongoose = require('mongoose');
 const Blueprint = require('../models/Blueprint');
 const History = require('../models/History');
-const mongoose = require('mongoose');
-const jwt = require('jsonwebtoken');
+const { authenticateAdmin, ensureMongoConnected } = require('../middleware/auth');
 
-// Auth Middleware
-const authenticateAdmin = (req, res, next) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader) return res.status(401).json({ error: 'No token provided' });
-    const token = authHeader.split(' ')[1];
-    try {
-        const decoded = jwt.verify(token, process.env.JWT_SECRET || 'supersecretkey_change_me');
-        req.user = decoded;
-        next();
-    } catch (err) {
-        return res.status(401).json({ error: 'Invalid token' });
-    }
-};
-
-// In-Memory fallback for Vercel when MongoDB is not ready/connected
-let memoryStore = {
-    "Campaign Node": {
-        name: "Campaign Node",
+// In-Memory fallback only when MongoDB is unreachable
+const memoryStore = {
+    'Campaign Node': {
+        _id: 'mem_default',
+        name: 'Campaign Node',
+        is_published: false,
         structure: {
-            type: "campaign",
+            type: 'campaign',
             content: {
-                headline: "Awaiting Connection...",
-                imageUrl: "",
-                targetUrl: "",
+                headline: 'Awaiting Connection...',
+                imageUrl: '',
+                targetUrl: '',
+                target_platform: 'both',
                 is_published: false
             }
         }
     }
 };
 
-// GET all
+// GET all (kept public for compatibility with main backend/services)
 router.get('/', async (req, res) => {
     try {
-        if (mongoose.connection.readyState === 1) {
+        const connected = await ensureMongoConnected();
+        if (connected) {
             const blueprints = await Blueprint.find().sort({ updated_at: -1 }).lean();
-            if (blueprints.length > 0) return res.json(blueprints);
+            return res.json(blueprints);
         }
-        // Fallback
-        res.json(Object.values(memoryStore));
+        return res.json(Object.values(memoryStore));
     } catch (err) {
-        res.json(Object.values(memoryStore));
+        console.error('[Blueprints] List error:', err.message);
+        return res.status(500).json({ error: 'Failed to load blueprints', details: err.message });
     }
 });
 
-// GET active
+// GET active (called directly by Python backend /api/v2/campaigns/active without auth)
 router.get('/active', async (req, res) => {
     try {
-        if (mongoose.connection.readyState === 1) {
+        const connected = await ensureMongoConnected();
+        if (connected) {
             const blueprint = await Blueprint.findOne({ is_published: true }).sort({ updated_at: -1 }).lean();
             if (blueprint) return res.json(blueprint);
-            const any = await Blueprint.findOne().sort({ updated_at: -1 }).lean();
-            if (any) return res.json(any);
+            const latest = await Blueprint.findOne().sort({ updated_at: -1 }).lean();
+            if (latest) return res.json(latest);
         }
     } catch (err) {
-        console.error('Active fetch error:', err.message);
+        console.error('[Blueprints] Active fetch error:', err.message);
     }
-    // Fallback to memory
-    res.json(memoryStore["Campaign Node"]);
+    const published = Object.values(memoryStore).find(b => b.is_published);
+    return res.json(published || memoryStore['Campaign Node']);
 });
 
-// CREATE/UPDATE
+// CREATE / UPDATE
 router.post('/', authenticateAdmin, async (req, res) => {
-    const { name, structure } = req.body;
+    const { name, structure } = req.body || {};
+    if (!name || !structure) {
+        return res.status(400).json({ error: 'Missing name or structure' });
+    }
+
+    const isPublished = Boolean(structure?.content?.is_published);
+    memoryStore[name] = {
+        _id: memoryStore[name]?._id || `mem_${Date.now()}`,
+        name,
+        structure,
+        is_published: isPublished,
+        updated_at: new Date()
+    };
+
     try {
-        if (!name || !structure) return res.status(400).json({ error: 'Missing name or structure' });
-
-        // Update memory store anyway for instant feedback
-        memoryStore[name] = { name, structure, updated_at: new Date() };
-
-        if (mongoose.connection.readyState === 1) {
+        const connected = await ensureMongoConnected();
+        if (connected) {
             let blueprint = await Blueprint.findOne({ name });
             if (blueprint) {
                 blueprint.structure = structure;
+                blueprint.is_published = isPublished;
                 blueprint.updated_at = Date.now();
                 await blueprint.save();
             } else {
-                blueprint = new Blueprint({ name, structure });
+                blueprint = new Blueprint({ name, structure, is_published: isPublished });
                 await blueprint.save();
             }
 
-            // Record save history
             try {
-                const historyRecord = new History({
+                await new History({
                     blueprint_id: blueprint._id,
                     structure: blueprint.structure,
                     action: 'save'
-                });
-                await historyRecord.save();
+                }).save();
             } catch (histErr) {
-                console.error('Failed to save history:', histErr.message);
+                console.error('[Blueprints] Failed to save history:', histErr.message);
             }
 
             return res.json(blueprint);
-        } else {
-            // Log but don't fail! This is the key change for "fast fix"
-            console.warn('DB not ready, saved to memory only');
-            return res.json({ ...memoryStore[name], _id: 'mem_' + Date.now() });
         }
+
+        console.warn('[Blueprints] MongoDB not connected; saved to memory only');
+        return res.json({ ...memoryStore[name], warning: 'MongoDB disconnected; saved in memory only' });
     } catch (err) {
-        console.error('Save error:', err.message);
-        // Desperate fallback to memory
-        res.json({ ...memoryStore[name], _id: 'mem_err_' + Date.now(), error: err.message });
+        console.error('[Blueprints] Save error:', err.message);
+        return res.status(500).json({ error: 'Failed to save blueprint', details: err.message });
     }
 });
 
 // PUBLISH
 router.post('/publish/:id', authenticateAdmin, async (req, res) => {
+    const id = req.params.id;
     try {
-        const id = req.params.id;
-        
-        // Memory update
-        Object.values(memoryStore).forEach(b => b.is_published = false);
-        const memMatch = Object.values(memoryStore).find(b => b.name === "Campaign Node");
-        if (memMatch) memMatch.is_published = true;
+        const connected = await ensureMongoConnected();
+        if (connected && !id.startsWith('mem_')) {
+            if (!mongoose.Types.ObjectId.isValid(id)) {
+                return res.status(400).json({ error: 'Invalid blueprint ID' });
+            }
+            const target = await Blueprint.findById(id);
+            if (!target) {
+                return res.status(404).json({ error: 'Blueprint not found' });
+            }
 
-        if (mongoose.connection.readyState === 1 && !id.startsWith('mem_')) {
             await Blueprint.updateMany({}, { is_published: false });
-            const blueprint = await Blueprint.findByIdAndUpdate(id, { is_published: true, updated_at: Date.now() }, { new: true });
-            
-            // Record history
+            const nextStructure = target.structure && typeof target.structure === 'object'
+                ? {
+                    ...target.structure,
+                    content: {
+                        ...(target.structure.content || {}),
+                        is_published: true
+                    }
+                }
+                : target.structure;
+
+            const blueprint = await Blueprint.findByIdAndUpdate(
+                id,
+                { is_published: true, structure: nextStructure, updated_at: Date.now() },
+                { new: true }
+            );
+
             try {
-                const historyRecord = new History({
-                    blueprint_id: id,
+                await new History({
+                    blueprint_id: blueprint._id,
                     structure: blueprint.structure,
                     action: 'publish'
-                });
-                await historyRecord.save();
+                }).save();
             } catch (histErr) {
-                console.error('Failed to save publish history:', histErr.message);
+                console.error('[Blueprints] Failed to save publish history:', histErr.message);
             }
 
             return res.json(blueprint);
         }
-        res.json(memoryStore["Campaign Node"]);
+
+        // Memory fallback when MongoDB is unavailable
+        Object.values(memoryStore).forEach(b => {
+            b.is_published = false;
+            if (b.structure?.content) b.structure.content.is_published = false;
+        });
+        const memMatch = Object.values(memoryStore).find(b => b._id === id || b.name === id)
+            || memoryStore['Campaign Node'];
+        if (memMatch) {
+            memMatch.is_published = true;
+            if (memMatch.structure?.content) memMatch.structure.content.is_published = true;
+        }
+        return res.json(memMatch || null);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        console.error('[Blueprints] Publish error:', err.message);
+        return res.status(500).json({ error: 'Failed to publish blueprint', details: err.message });
     }
 });
 
-// GET HISTORY
+// GET HISTORY for a specific blueprint
 router.get('/history/:id', async (req, res) => {
     try {
-        if (mongoose.connection.readyState === 1 && !req.params.id.startsWith('mem_')) {
-            const history = await History.find({ blueprint_id: req.params.id })
-                                         .sort({ timestamp: -1 })
-                                         .limit(20)
-                                         .lean();
+        const id = req.params.id;
+        const connected = await ensureMongoConnected();
+        if (connected && !id.startsWith('mem_') && mongoose.Types.ObjectId.isValid(id)) {
+            const history = await History.find({ blueprint_id: id })
+                .sort({ timestamp: -1 })
+                .limit(20)
+                .lean();
             return res.json(history);
         }
-        // Fallback for memory store
-        res.json([]);
+        return res.json([]);
     } catch (err) {
-        console.error('History fetch error:', err.message);
-        res.json([]);
+        console.error('[Blueprints] History fetch error:', err.message);
+        return res.json([]);
     }
 });
 

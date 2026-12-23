@@ -1,27 +1,57 @@
-require('dotenv').config();
+const fs = require('fs');
+const path = require('path');
+const dotenv = require('dotenv');
+
+// Load .env.local first (Vercel CLI local env), then .env as fallback
+const envLocalPath = path.resolve(__dirname, '.env.local');
+const envPath = path.resolve(__dirname, '.env');
+if (fs.existsSync(envLocalPath)) {
+    dotenv.config({ path: envLocalPath });
+}
+if (fs.existsSync(envPath)) {
+    dotenv.config({ path: envPath });
+}
+
+const crypto = require('crypto');
 const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
 const jwt = require('jsonwebtoken');
 const mongoose = require('mongoose');
 
+const {
+    PYTHON_API_URL,
+    getJwtSecret,
+    authenticateAdmin,
+    getPyHeaders,
+    handleProxyError,
+    ensureMongoConnected
+} = require('./middleware/auth');
+
+const Blueprint = require('./models/Blueprint');
+const blueprintRoutes = require('./routes/blueprints');
+const historyRoutes = require('./routes/history');
+const internshipRoutes = require('./routes/internships');
+const { startInternshipScheduler } = require('./services/internshipSync');
+
 const app = express();
-const PYTHON_API_URL = (process.env.PYTHON_API_URL || 'https://api.uniintel.in').trim().replace(/\/$/, '');
-const JWT_SECRET = process.env.JWT_SECRET || 'supersecretkey_change_me';
 const ADMIN_EMAIL = process.env.ADMIN_EMAIL || '';
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
 
-// Connect MongoDB for blueprints/history (optional)
-if (process.env.MONGODB_URI && process.env.MONGODB_URI !== 'supersecretkey_change_me') {
-    mongoose.connect(process.env.MONGODB_URI).catch(e => console.warn('[MongoDB] Connection skipped:', e.message));
-}
-
-// Import sub-routers
-const blueprintRoutes = require('./routes/blueprints');
-const historyRoutes = require('./routes/history');
+// Initiate MongoDB connection on startup (also lazily awaited in blueprint routes)
+ensureMongoConnected();
 
 // --- MIDDLEWARE ---
-app.use(cors({ origin: '*' }));
+const allowedOrigins = (process.env.CORS_ORIGINS || '')
+    .split(',')
+    .map(o => o.trim())
+    .filter(Boolean);
+
+app.use(cors({
+    origin: allowedOrigins.length > 0 ? allowedOrigins : '*',
+    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization']
+}));
 app.use(express.json({ limit: '10mb' }));
 
 // Tunnel bypass header for any localtunnel proxies
@@ -33,42 +63,95 @@ app.use((req, res, next) => {
     next();
 });
 
-// --- AUTH MIDDLEWARE ---
-const authenticateAdmin = (req, res, next) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader) return res.status(401).json({ error: 'No token provided' });
-    const token = authHeader.split(' ')[1];
-    try {
-        const decoded = jwt.verify(token, JWT_SECRET);
-        req.user = decoded;
-        next();
-    } catch (err) {
-        return res.status(401).json({ error: 'Invalid token' });
-    }
+const safeEqual = (a, b) => {
+    const bufA = Buffer.from(String(a));
+    const bufB = Buffer.from(String(b));
+    if (bufA.length !== bufB.length) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
 };
-
-// Build authenticated axios config for Python backend
-const pyHeaders = (adminToken) => ({
-    headers: { 'Authorization': `Bearer ${adminToken || process.env.ADMIN_JWT_SECRET || ''}`, 'Content-Type': 'application/json' }
-});
 
 // --- HEALTH CHECK ---
 app.get('/', (req, res) => {
-    res.json({ status: 'UniIntel Admin Relay Online', backend: PYTHON_API_URL, node: 'Vercel-Express' });
+    res.json({
+        status: 'UniIntel Admin Relay Online',
+        backend: PYTHON_API_URL,
+        mongo: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected',
+        node: 'Vercel-Express'
+    });
 });
 
-// --- AUTH ROUTE (Public) ---
+// --- AUTH ROUTES (Public login, Authenticated logout) ---
 app.post('/api/auth/login', async (req, res) => {
-    const { email, password } = req.body || {};
-    const rawEmails = ADMIN_EMAIL.replace(/['"]/g, '');
-    const authorized = rawEmails.split(',').map(e => e.trim().toLowerCase());
+    const email = (req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+
+    if (!email || !password) {
+        return res.status(400).json({ status: 'error', error: 'Email and password are required' });
+    }
+
+    // 1. Primary auth: create a real AdminSession on the Python backend
+    try {
+        const pyRes = await axios.post(
+            `${PYTHON_API_URL}/api/admin/login`,
+            { email, password },
+            { headers: { 'Content-Type': 'application/json' }, timeout: 15000 }
+        );
+        const pyToken = pyRes.data?.token;
+        if (pyToken) {
+            const token = jwt.sign(
+                { email, role: pyRes.data?.role || 'admin', pyToken },
+                getJwtSecret(),
+                { expiresIn: '1h' } // Matches Python AdminSession 1-hour expiry
+            );
+            return res.json({ status: 'success', token, role: 'admin' });
+        }
+    } catch (err) {
+        // If Python explicitly rejected credentials, fail immediately with 401
+        if (err.response && (err.response.status === 401 || err.response.status === 403)) {
+            return res.status(401).json({ status: 'error', error: 'Invalid credentials' });
+        }
+        console.warn('[Auth] Python login unavailable, trying local env fallback:', err.message);
+    }
+
+    // 2. Fallback: local ADMIN_EMAIL / ADMIN_PASSWORD (only if Python login is unreachable or unconfigured)
+    const authorized = ADMIN_EMAIL
+        .replace(/['"]/g, '')
+        .split(',')
+        .map(e => e.trim().toLowerCase())
+        .filter(Boolean);
     const cleanPass = ADMIN_PASSWORD.replace(/['"]/g, '').trim();
 
-    if (authorized.includes((email || '').trim().toLowerCase()) && password === cleanPass) {
-        const token = jwt.sign({ email }, JWT_SECRET, { expiresIn: '7d' });
-        return res.json({ status: 'success', token, role: 'admin' });
+    if (cleanPass && authorized.includes(email) && safeEqual(password, cleanPass)) {
+        const pyToken = process.env.ADMIN_SECRET_TOKEN || '';
+        const token = jwt.sign(
+            { email, role: 'admin', pyToken },
+            getJwtSecret(),
+            { expiresIn: pyToken ? '7d' : '1h' }
+        );
+        return res.json({
+            status: 'success',
+            token,
+            role: 'admin',
+            warning: pyToken ? undefined : 'Authenticated locally; upstream Python session token unavailable.'
+        });
     }
-    res.status(401).json({ status: 'error', error: 'Invalid credentials' });
+
+    return res.status(401).json({ status: 'error', error: 'Invalid credentials' });
+});
+
+app.post('/api/auth/logout', authenticateAdmin, async (req, res) => {
+    try {
+        if (req.user?.pyToken) {
+            await axios.post(
+                `${PYTHON_API_URL}/api/admin/logout`,
+                {},
+                { ...getPyHeaders(req), timeout: 8000 }
+            );
+        }
+    } catch (err) {
+        console.warn('[Auth] Upstream logout warning:', err.message);
+    }
+    res.json({ status: 'success' });
 });
 
 // ============================================================
@@ -78,38 +161,44 @@ app.get('/api/articles', authenticateAdmin, async (req, res) => {
     try {
         const { category } = req.query;
         let url = `${PYTHON_API_URL}/api/admin/articles`;
-        if (category) url += `?category=${encodeURIComponent(category)}`;
-        const r = await axios.get(url, { ...pyHeaders(), timeout: 15000 });
+        if (category && category !== 'All') {
+            url += `?category=${encodeURIComponent(category)}`;
+        }
+        const r = await axios.get(url, { ...getPyHeaders(req), timeout: 15000 });
         res.json(r.data);
     } catch (err) {
-        res.status(500).json({ error: 'Failed to fetch articles', details: err.message });
+        handleProxyError(res, err, 'Failed to fetch articles');
     }
 });
 
 app.post('/api/articles', authenticateAdmin, async (req, res) => {
     try {
-        const r = await axios.post(`${PYTHON_API_URL}/api/admin/articles`, req.body, { ...pyHeaders(), timeout: 15000 });
+        const payload = {
+            ...(req.body || {}),
+            country: (req.body?.country || '').trim() || 'Global'
+        };
+        const r = await axios.post(`${PYTHON_API_URL}/api/admin/articles`, payload, { ...getPyHeaders(req), timeout: 15000 });
         res.json(r.data);
     } catch (err) {
-        res.status(500).json({ error: 'Failed to create article', details: err.message });
+        handleProxyError(res, err, 'Failed to create article');
     }
 });
 
 app.put('/api/articles/:id', authenticateAdmin, async (req, res) => {
     try {
-        const r = await axios.put(`${PYTHON_API_URL}/api/admin/articles/${req.params.id}`, req.body, { ...pyHeaders(), timeout: 15000 });
+        const r = await axios.put(`${PYTHON_API_URL}/api/admin/articles/${encodeURIComponent(req.params.id)}`, req.body, { ...getPyHeaders(req), timeout: 15000 });
         res.json(r.data);
     } catch (err) {
-        res.status(500).json({ error: 'Failed to update article', details: err.message });
+        handleProxyError(res, err, 'Failed to update article');
     }
 });
 
 app.delete('/api/articles/:id', authenticateAdmin, async (req, res) => {
     try {
-        const r = await axios.delete(`${PYTHON_API_URL}/api/admin/articles/${req.params.id}`, { ...pyHeaders(), timeout: 15000 });
+        const r = await axios.delete(`${PYTHON_API_URL}/api/admin/articles/${encodeURIComponent(req.params.id)}`, { ...getPyHeaders(req), timeout: 15000 });
         res.json(r.data);
     } catch (err) {
-        res.status(500).json({ error: 'Failed to delete article', details: err.message });
+        handleProxyError(res, err, 'Failed to delete article');
     }
 });
 
@@ -118,37 +207,37 @@ app.delete('/api/articles/:id', authenticateAdmin, async (req, res) => {
 // ============================================================
 app.get('/api/ads', authenticateAdmin, async (req, res) => {
     try {
-        const r = await axios.get(`${PYTHON_API_URL}/api/admin/ads`, { ...pyHeaders(), timeout: 15000 });
+        const r = await axios.get(`${PYTHON_API_URL}/api/admin/ads`, { ...getPyHeaders(req), timeout: 15000 });
         res.json(r.data);
     } catch (err) {
-        res.status(500).json({ error: 'Failed to fetch ads', details: err.message });
+        handleProxyError(res, err, 'Failed to fetch ads');
     }
 });
 
 app.post('/api/ads', authenticateAdmin, async (req, res) => {
     try {
-        const r = await axios.post(`${PYTHON_API_URL}/api/admin/ads`, req.body, { ...pyHeaders(), timeout: 15000 });
+        const r = await axios.post(`${PYTHON_API_URL}/api/admin/ads`, req.body, { ...getPyHeaders(req), timeout: 15000 });
         res.json(r.data);
     } catch (err) {
-        res.status(500).json({ error: 'Failed to create ad', details: err.message });
+        handleProxyError(res, err, 'Failed to create ad');
     }
 });
 
 app.put('/api/ads/:id', authenticateAdmin, async (req, res) => {
     try {
-        const r = await axios.put(`${PYTHON_API_URL}/api/admin/ads/${req.params.id}`, req.body, { ...pyHeaders(), timeout: 15000 });
+        const r = await axios.put(`${PYTHON_API_URL}/api/admin/ads/${encodeURIComponent(req.params.id)}`, req.body, { ...getPyHeaders(req), timeout: 15000 });
         res.json(r.data);
     } catch (err) {
-        res.status(500).json({ error: 'Failed to update ad', details: err.message });
+        handleProxyError(res, err, 'Failed to update ad');
     }
 });
 
 app.delete('/api/ads/:id', authenticateAdmin, async (req, res) => {
     try {
-        const r = await axios.delete(`${PYTHON_API_URL}/api/admin/ads/${req.params.id}`, { ...pyHeaders(), timeout: 15000 });
+        const r = await axios.delete(`${PYTHON_API_URL}/api/admin/ads/${encodeURIComponent(req.params.id)}`, { ...getPyHeaders(req), timeout: 15000 });
         res.json(r.data);
     } catch (err) {
-        res.status(500).json({ error: 'Failed to delete ad', details: err.message });
+        handleProxyError(res, err, 'Failed to delete ad');
     }
 });
 
@@ -157,37 +246,37 @@ app.delete('/api/ads/:id', authenticateAdmin, async (req, res) => {
 // ============================================================
 app.get('/api/newspapers', authenticateAdmin, async (req, res) => {
     try {
-        const r = await axios.get(`${PYTHON_API_URL}/api/admin/newspapers`, { ...pyHeaders(), timeout: 15000 });
+        const r = await axios.get(`${PYTHON_API_URL}/api/admin/newspapers`, { ...getPyHeaders(req), timeout: 15000 });
         res.json(r.data);
     } catch (err) {
-        res.status(500).json({ error: 'Failed to fetch newspapers', details: err.message });
+        handleProxyError(res, err, 'Failed to fetch newspapers');
     }
 });
 
 app.post('/api/newspapers', authenticateAdmin, async (req, res) => {
     try {
-        const r = await axios.post(`${PYTHON_API_URL}/api/admin/newspapers`, req.body, { ...pyHeaders(), timeout: 15000 });
+        const r = await axios.post(`${PYTHON_API_URL}/api/admin/newspapers`, req.body, { ...getPyHeaders(req), timeout: 15000 });
         res.json(r.data);
     } catch (err) {
-        res.status(500).json({ error: 'Failed to create newspaper', details: err.message });
+        handleProxyError(res, err, 'Failed to create newspaper');
     }
 });
 
 app.put('/api/newspapers/:id', authenticateAdmin, async (req, res) => {
     try {
-        const r = await axios.put(`${PYTHON_API_URL}/api/admin/newspapers/${req.params.id}`, req.body, { ...pyHeaders(), timeout: 15000 });
+        const r = await axios.put(`${PYTHON_API_URL}/api/admin/newspapers/${encodeURIComponent(req.params.id)}`, req.body, { ...getPyHeaders(req), timeout: 15000 });
         res.json(r.data);
     } catch (err) {
-        res.status(500).json({ error: 'Failed to update newspaper', details: err.message });
+        handleProxyError(res, err, 'Failed to update newspaper');
     }
 });
 
 app.delete('/api/newspapers/:id', authenticateAdmin, async (req, res) => {
     try {
-        const r = await axios.delete(`${PYTHON_API_URL}/api/admin/newspapers/${req.params.id}`, { ...pyHeaders(), timeout: 15000 });
+        const r = await axios.delete(`${PYTHON_API_URL}/api/admin/newspapers/${encodeURIComponent(req.params.id)}`, { ...getPyHeaders(req), timeout: 15000 });
         res.json(r.data);
     } catch (err) {
-        res.status(500).json({ error: 'Failed to delete newspaper', details: err.message });
+        handleProxyError(res, err, 'Failed to delete newspaper');
     }
 });
 
@@ -196,37 +285,37 @@ app.delete('/api/newspapers/:id', authenticateAdmin, async (req, res) => {
 // ============================================================
 app.post('/api/pipeline/trigger-ingest', authenticateAdmin, async (req, res) => {
     try {
-        const r = await axios.post(`${PYTHON_API_URL}/api/admin/trigger-ingest`, {}, { ...pyHeaders(), timeout: 30000 });
+        const r = await axios.post(`${PYTHON_API_URL}/api/admin/trigger-ingest`, {}, { ...getPyHeaders(req), timeout: 30000 });
         res.json(r.data);
     } catch (err) {
-        res.status(500).json({ error: 'Ingest trigger failed', details: err.message });
+        handleProxyError(res, err, 'Ingest trigger failed');
     }
 });
 
 app.post('/api/pipeline/refresh-digest', authenticateAdmin, async (req, res) => {
     try {
-        const r = await axios.post(`${PYTHON_API_URL}/api/admin/refresh-digest`, {}, { ...pyHeaders(), timeout: 30000 });
+        const r = await axios.post(`${PYTHON_API_URL}/api/admin/refresh-digest`, {}, { ...getPyHeaders(req), timeout: 30000 });
         res.json(r.data);
     } catch (err) {
-        res.status(500).json({ error: 'Refresh failed', details: err.message });
+        handleProxyError(res, err, 'Refresh failed');
     }
 });
 
 app.post('/api/pipeline/clear-cache', authenticateAdmin, async (req, res) => {
     try {
-        const r = await axios.post(`${PYTHON_API_URL}/api/admin/clear-cache`, {}, { ...pyHeaders(), timeout: 15000 });
+        const r = await axios.post(`${PYTHON_API_URL}/api/admin/clear-cache`, {}, { ...getPyHeaders(req), timeout: 15000 });
         res.json(r.data);
     } catch (err) {
-        res.status(500).json({ error: 'Cache clear failed', details: err.message });
+        handleProxyError(res, err, 'Cache clear failed');
     }
 });
 
 app.get('/api/pipeline/keypool-status', authenticateAdmin, async (req, res) => {
     try {
-        const r = await axios.get(`${PYTHON_API_URL}/api/admin/keypool-status`, { ...pyHeaders(), timeout: 10000 });
+        const r = await axios.get(`${PYTHON_API_URL}/api/admin/keypool-status`, { ...getPyHeaders(req), timeout: 10000 });
         res.json(r.data);
     } catch (err) {
-        res.status(500).json({ error: 'Key pool status unavailable', details: err.message });
+        handleProxyError(res, err, 'Key pool status unavailable');
     }
 });
 
@@ -235,69 +324,94 @@ app.get('/api/pipeline/health', async (req, res) => {
         const r = await axios.get(`${PYTHON_API_URL}/api/v2/system/health`, { timeout: 10000 });
         res.json(r.data);
     } catch (err) {
-        res.status(500).json({ error: 'Backend unreachable', details: err.message });
+        handleProxyError(res, err, 'Backend unreachable');
     }
 });
 
 // ============================================================
-// SYSTEM CONFIG + HISTORY + SYNC (Legacy relay)
+// SYSTEM CONFIG + SYNC + STATS
 // ============================================================
 app.get('/api/config', authenticateAdmin, async (req, res) => {
     try {
-        const r = await axios.get(`${PYTHON_API_URL}/api/admin/config`, { ...pyHeaders(), timeout: 10000 });
-        // Return as array for SystemSettings compat
-        const data = r.data;
+        const r = await axios.get(`${PYTHON_API_URL}/api/admin/config`, { ...getPyHeaders(req), timeout: 10000 });
+        const data = r.data && typeof r.data === 'object' ? r.data : {};
         const arr = Object.entries(data).map(([config_key, config_value]) => ({ config_key, config_value }));
         res.json(arr);
     } catch (err) {
-        res.status(500).json({ error: 'Config unavailable', details: err.message });
+        handleProxyError(res, err, 'Config unavailable');
     }
 });
 
 app.post('/api/config', authenticateAdmin, async (req, res) => {
     try {
-        const { config_key, config_value } = req.body;
-        const r = await axios.post(`${PYTHON_API_URL}/api/admin/config`, { [config_key]: config_value }, { ...pyHeaders(), timeout: 10000 });
+        const { config_key, config_value } = req.body || {};
+        if (!config_key) {
+            return res.status(400).json({ error: 'config_key is required' });
+        }
+        const r = await axios.post(`${PYTHON_API_URL}/api/admin/config`, { [config_key]: String(config_value ?? '') }, { ...getPyHeaders(req), timeout: 10000 });
         res.json(r.data);
     } catch (err) {
-        res.status(500).json({ error: 'Config update failed', details: err.message });
+        handleProxyError(res, err, 'Config update failed');
     }
 });
-
-// Commented out to resolve endpoint shadowing; GET /api/history is managed by historyRoutes subrouter below.
-// app.get('/api/history', authenticateAdmin, async (req, res) => {
-//     try {
-//         const r = await axios.get(`${PYTHON_API_URL}/api/admin/history`, { ...pyHeaders(), timeout: 10000 });
-//         res.json(r.data);
-//     } catch (err) {
-//         res.status(500).json({ error: 'History unavailable', details: err.message });
-//     }
-// });
 
 app.post('/api/sync-intelligence', authenticateAdmin, async (req, res) => {
     try {
-        const r = await axios.post(`${PYTHON_API_URL}/api/admin/refresh-digest`, {}, { ...pyHeaders(), timeout: 30000 });
+        const r = await axios.post(`${PYTHON_API_URL}/api/admin/refresh-digest`, {}, { ...getPyHeaders(req), timeout: 30000 });
         res.json(r.data);
     } catch (err) {
-        res.status(500).json({ error: 'Sync failed', details: err.message });
+        handleProxyError(res, err, 'Sync failed');
     }
 });
 
-// Stats endpoint for dashboard
+// Aggregated stats endpoint for DashboardHome (combines Python stats + ads + newspapers + MongoDB blueprints)
 app.get('/api/stats', authenticateAdmin, async (req, res) => {
-    try {
-        const r = await axios.get(`${PYTHON_API_URL}/api/admin/stats`, { ...pyHeaders(), timeout: 10000 });
-        res.json(r.data);
-    } catch (err) {
-        res.status(500).json({ error: 'Stats unavailable', details: err.message });
+    const headers = { ...getPyHeaders(req), timeout: 10000 };
+    const [statsRes, adsRes, papersRes, mongoReady] = await Promise.allSettled([
+        axios.get(`${PYTHON_API_URL}/api/admin/stats`, headers),
+        axios.get(`${PYTHON_API_URL}/api/admin/ads`, headers),
+        axios.get(`${PYTHON_API_URL}/api/admin/newspapers`, headers),
+        ensureMongoConnected()
+    ]);
+
+    if (statsRes.status === 'rejected') {
+        return handleProxyError(res, statsRes.reason, 'Stats unavailable');
     }
+
+    const base = statsRes.value.data || {};
+    const counts = { ...(base.counts || {}) };
+
+    if (adsRes.status === 'fulfilled' && Array.isArray(adsRes.value.data)) {
+        counts.advertisements = adsRes.value.data.length;
+    }
+    if (papersRes.status === 'fulfilled' && Array.isArray(papersRes.value.data)) {
+        counts.newspapers = papersRes.value.data.length;
+    }
+    if (mongoReady.status === 'fulfilled' && mongoReady.value) {
+        try {
+            counts.blueprints = await Blueprint.countDocuments();
+        } catch (err) {
+            console.warn('[Stats] Blueprint count failed:', err.message);
+        }
+    }
+
+    res.json({
+        ...base,
+        counts
+    });
 });
 
 // ============================================================
-// BLUEPRINTS + HISTORY (MongoDB-backed sub-routers)
+// BLUEPRINTS (MongoDB) + INTERNSHIP AUTO-POSTER (MongoDB) + HISTORY (Python Relay)
 // ============================================================
 app.use('/api/blueprints', blueprintRoutes);
 app.use('/api/history', historyRoutes);
+app.use('/api/internships', internshipRoutes);
 
 const PORT = process.env.PORT || 5000;
-app.listen(PORT, () => console.log(`UniIntel Admin Relay on port ${PORT} → ${PYTHON_API_URL}`));
+if (require.main === module) {
+    startInternshipScheduler();
+    app.listen(PORT, () => console.log(`UniIntel Admin Relay on port ${PORT} -> ${PYTHON_API_URL}`));
+}
+
+module.exports = app;
