@@ -345,9 +345,12 @@ const resolvePythonToken = async (explicitToken = '') => {
     return { token: '', mode: 'unavailable', error: 'Python login returned no token' };
 };
 
+const normalizeApplyUrl = (raw = '') => String(raw || '').trim().toLowerCase().split('?')[0].split('#')[0].replace(/\/+$/, '');
+
 const buildArticlePayload = (job, bannerImageUrl) => {
     const cleanTitleBase = `${job.company} — ${job.title}`;
-    const title = /\b(intern|internship)\b/i.test(cleanTitleBase)
+    // Python student_filter.py matches "internship(s)", NOT singular "intern", so ensure the literal word is in the title.
+    const title = /\binternships?\b/i.test(cleanTitleBase)
         ? cleanTitleBase
         : `${cleanTitleBase} (Internship)`;
 
@@ -496,12 +499,8 @@ const runInternshipSync = async ({ explicitToken = '', forcePost = false, source
             }
         });
 
-        // Filter & deduplicate into MongoDB
-        const existingKeys = new Set(
-            (await InternshipJob.find({}, { dedupKey: 1 }).lean()).map(d => d.dedupKey)
-        );
-
-        const newDocs = [];
+        // Filter candidates first, then deduplicate using bounded $in queries (dedupKey + normalized applyUrl)
+        const pending = [];
         for (const { job, source } of fetchedCandidates) {
             const country = detectCountry(job.location, job.sourceRegion);
             const isIndia = country === 'India' || INDIA_PATTERN.test(job.location);
@@ -515,11 +514,31 @@ const runInternshipSync = async ({ explicitToken = '', forcePost = false, source
             summary.matched += 1;
 
             const dedupKey = makeDedupKey(job.provider, source.token, job.externalId, job.applyUrl);
-            if (existingKeys.has(dedupKey)) {
+            const normUrl = normalizeApplyUrl(job.applyUrl);
+            pending.push({ job, source, country, isIndia, isRemote, isTech, dedupKey, normUrl });
+        }
+
+        const candidateKeys = [...new Set(pending.map(p => p.dedupKey))];
+        const candidateRawUrls = [...new Set(pending.map(p => p.job.applyUrl).filter(Boolean))];
+        const existingDocs = candidateKeys.length > 0
+            ? await InternshipJob.find(
+                { $or: [{ dedupKey: { $in: candidateKeys } }, { applyUrl: { $in: candidateRawUrls } }] },
+                { dedupKey: 1, applyUrl: 1 }
+            ).lean()
+            : [];
+
+        const existingKeys = new Set(existingDocs.map(d => d.dedupKey));
+        const existingUrls = new Set(existingDocs.map(d => normalizeApplyUrl(d.applyUrl)).filter(Boolean));
+
+        const newDocs = [];
+        for (const item of pending) {
+            const { job, source, country, isIndia, isRemote, isTech, dedupKey, normUrl } = item;
+            if (existingKeys.has(dedupKey) || (normUrl && existingUrls.has(normUrl))) {
                 summary.skippedDuplicates += 1;
                 continue;
             }
             existingKeys.add(dedupKey);
+            if (normUrl) existingUrls.add(normUrl);
 
             newDocs.push({
                 dedupKey,
@@ -659,6 +678,8 @@ module.exports = {
     runInternshipSync,
     postQueuedJobs,
     startInternshipScheduler,
+    buildArticlePayload,
+    normalizeApplyUrl,
     isInternshipRole,
     isTechRole,
     detectCountry

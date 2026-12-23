@@ -54,9 +54,6 @@ app.use(cors({
 }));
 app.use(express.json({ limit: '10mb' }));
 
-// Tunnel bypass header for any localtunnel proxies
-axios.defaults.headers.common['Bypass-Tunnel-Reminder'] = 'true';
-
 // Request Logger
 app.use((req, res, next) => {
     console.log(`[${new Date().toISOString()}] ${req.method} ${req.url}`);
