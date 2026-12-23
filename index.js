@@ -71,11 +71,12 @@ const safeEqual = (a, b) => {
 };
 
 // --- HEALTH CHECK ---
-app.get('/', (req, res) => {
+app.get('/', async (req, res) => {
+    const connected = await ensureMongoConnected();
     res.json({
         status: 'UniIntel Admin Relay Online',
         backend: PYTHON_API_URL,
-        mongo: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected',
+        mongo: connected ? 'connected' : 'disconnected',
         node: 'Vercel-Express'
     });
 });
