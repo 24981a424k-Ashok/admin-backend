@@ -34,7 +34,6 @@ const authenticateAdmin = (req, res, next) => {
 const getPyHeaders = (req) => {
     const token = (req && req.user && req.user.pyToken)
         || process.env.ADMIN_SECRET_TOKEN
-        || process.env.ADMIN_JWT_SECRET
         || '';
     const headers = { 'Content-Type': 'application/json' };
     if (token) {

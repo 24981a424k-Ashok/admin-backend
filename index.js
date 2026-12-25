@@ -17,7 +17,6 @@ const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
 const jwt = require('jsonwebtoken');
-const mongoose = require('mongoose');
 
 const {
     PYTHON_API_URL,

@@ -5,7 +5,6 @@ const router = express.Router();
 
 const InternshipSource = require('../models/InternshipSource');
 const InternshipJob = require('../models/InternshipJob');
-const InternshipSettings = require('../models/InternshipSettings');
 const { authenticateAdmin, ensureMongoConnected } = require('../middleware/auth');
 const {
     ensureDefaults,
@@ -42,7 +41,7 @@ router.post('/cron-sync', async (req, res) => {
     }
 });
 
-// Support GET for free cron services (e.g., cron-job.org / Vercel Schedules) that issue GET requests
+// Support GET for cron services that issue GET requests (header-only secret, never query string)
 router.get('/cron-sync', async (req, res) => {
     const expected = (process.env.CRON_SECRET || '').trim();
     if (!expected) {
@@ -50,9 +49,8 @@ router.get('/cron-sync', async (req, res) => {
     }
     const headerSecret = req.headers['x-cron-secret']
         || (req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7).trim() : '');
-    const querySecret = typeof req.query?.secret === 'string' ? req.query.secret : '';
 
-    if (!safeEqual(headerSecret || querySecret, expected)) {
+    if (!safeEqual(headerSecret, expected)) {
         return res.status(401).json({ error: 'Invalid cron secret' });
     }
 

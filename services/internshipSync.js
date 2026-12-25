@@ -6,9 +6,11 @@ const InternshipSettings = require('../models/InternshipSettings');
 const { PYTHON_API_URL, ensureMongoConnected } = require('../middleware/auth');
 
 const USER_AGENT = 'UniIntel-Internship-Relay/1.0';
-const FETCH_TIMEOUT_MS = 12000;
-const POST_TIMEOUT_MS = 15000;
-const CONCURRENCY = 6;
+const FETCH_TIMEOUT_MS = 6000;
+const POST_TIMEOUT_MS = 8000;
+const CONCURRENCY = 12;
+const POST_CONCURRENCY = 3;
+const SYNC_LOCK_TTL_MS = 2 * 60 * 1000;
 
 // Verified live HTTP 200 public ATS boards & feeds (keyless official JSON APIs)
 const DEFAULT_SOURCES = [
@@ -159,7 +161,7 @@ const ensureDefaults = async () => {
             intervalMinutes: 15,
             regionFilter: 'both',
             techOnly: true,
-            maxPerSync: 15,
+            maxPerSync: 8,
             nextSyncAt: new Date(Date.now() + 15 * 60 * 1000)
         });
     }
@@ -452,11 +454,33 @@ const runInternshipSync = async ({ explicitToken = '', forcePost = false, source
 
     syncInFlight = true;
     const startedAt = Date.now();
-    const settings = await ensureDefaults();
+    await ensureDefaults();
 
-    settings.lastSyncStatus = 'running';
-    settings.lastError = '';
-    await settings.save();
+    // Acquire atomic MongoDB lock (auto-expires after 2 min so Vercel timeouts can never permanently stick)
+    const lockCutoff = new Date(Date.now() - SYNC_LOCK_TTL_MS);
+    const settings = await InternshipSettings.findOneAndUpdate(
+        {
+            key: 'default',
+            $or: [
+                { lastSyncStatus: { $ne: 'running' } },
+                { syncStartedAt: null },
+                { syncStartedAt: { $lt: lockCutoff } }
+            ]
+        },
+        {
+            $set: {
+                lastSyncStatus: 'running',
+                syncStartedAt: new Date(),
+                lastError: ''
+            }
+        },
+        { new: true }
+    );
+
+    if (!settings) {
+        syncInFlight = false;
+        return { status: 'busy', message: 'A sync cycle is already running. Please wait a few seconds.' };
+    }
 
     const summary = {
         fetched: 0,
@@ -519,16 +543,25 @@ const runInternshipSync = async ({ explicitToken = '', forcePost = false, source
         }
 
         const candidateKeys = [...new Set(pending.map(p => p.dedupKey))];
+        const candidateNormUrls = [...new Set(pending.map(p => p.normUrl).filter(Boolean))];
         const candidateRawUrls = [...new Set(pending.map(p => p.job.applyUrl).filter(Boolean))];
         const existingDocs = candidateKeys.length > 0
             ? await InternshipJob.find(
-                { $or: [{ dedupKey: { $in: candidateKeys } }, { applyUrl: { $in: candidateRawUrls } }] },
-                { dedupKey: 1, applyUrl: 1 }
+                {
+                    $or: [
+                        { dedupKey: { $in: candidateKeys } },
+                        ...(candidateNormUrls.length > 0 ? [{ normalizedUrl: { $in: candidateNormUrls } }] : []),
+                        { applyUrl: { $in: candidateRawUrls } }
+                    ]
+                },
+                { dedupKey: 1, applyUrl: 1, normalizedUrl: 1 }
             ).lean()
             : [];
 
         const existingKeys = new Set(existingDocs.map(d => d.dedupKey));
-        const existingUrls = new Set(existingDocs.map(d => normalizeApplyUrl(d.applyUrl)).filter(Boolean));
+        const existingUrls = new Set(
+            existingDocs.map(d => d.normalizedUrl || normalizeApplyUrl(d.applyUrl)).filter(Boolean)
+        );
 
         const newDocs = [];
         for (const item of pending) {
@@ -554,6 +587,7 @@ const runInternshipSync = async ({ explicitToken = '', forcePost = false, source
                 department: job.department,
                 summary: job.summary,
                 applyUrl: job.applyUrl,
+                normalizedUrl: normUrl,
                 category: 'Scholarships & Internships',
                 status: 'queued',
                 fetchedAt: new Date()
@@ -584,11 +618,13 @@ const runInternshipSync = async ({ explicitToken = '', forcePost = false, source
             } else {
                 const toPost = await InternshipJob.find({ status: 'queued' })
                     .sort({ isIndia: -1, fetchedAt: -1 })
-                    .limit(settings.maxPerSync || 15);
+                    .limit(settings.maxPerSync || 8);
 
-                for (const jobDoc of toPost) {
-                    const postResult = await postSingleJob(jobDoc, authInfo.token, settings.bannerImageUrl);
-                    if (postResult.ok) {
+                const postResults = await runInBatches(toPost, POST_CONCURRENCY, async (jobDoc) => {
+                    return postSingleJob(jobDoc, authInfo.token, settings.bannerImageUrl);
+                });
+                for (const res of postResults) {
+                    if (res.status === 'fulfilled' && res.value?.ok) {
                         summary.posted += 1;
                     } else {
                         summary.failed += 1;
@@ -599,6 +635,7 @@ const runInternshipSync = async ({ explicitToken = '', forcePost = false, source
 
         summary.durationMs = Date.now() - startedAt;
         settings.lastSyncAt = new Date();
+        settings.syncStartedAt = null;
         settings.nextSyncAt = new Date(Date.now() + (settings.intervalMinutes || 15) * 60 * 1000);
         settings.lastSyncSummary = summary;
         settings.lastSyncStatus = (summary.failed > 0 || summary.sourceErrors > 0 || settings.lastError)
@@ -610,6 +647,7 @@ const runInternshipSync = async ({ explicitToken = '', forcePost = false, source
     } catch (err) {
         summary.durationMs = Date.now() - startedAt;
         settings.lastSyncAt = new Date();
+        settings.syncStartedAt = null;
         settings.nextSyncAt = new Date(Date.now() + (settings.intervalMinutes || 15) * 60 * 1000);
         settings.lastSyncStatus = 'error';
         settings.lastError = err.message;

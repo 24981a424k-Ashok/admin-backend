@@ -14,6 +14,7 @@ const InternshipJobSchema = new mongoose.Schema({
     department: { type: String, default: '' },
     summary: { type: String, default: '' },
     applyUrl: { type: String, required: true },
+    normalizedUrl: { type: String, default: '', index: true },
     category: { type: String, default: 'Scholarships & Internships' },
     status: {
         type: String,

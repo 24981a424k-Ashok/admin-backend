@@ -47,7 +47,7 @@ router.get('/active', async (req, res) => {
             const blueprint = await Blueprint.findOne({ is_published: true }).sort({ updated_at: -1 }).lean();
             if (blueprint) return res.json(blueprint);
             const latest = await Blueprint.findOne().sort({ updated_at: -1 }).lean();
-            if (latest) return res.json(latest);
+            return res.json(latest || null);
         }
     } catch (err) {
         console.error('[Blueprints] Active fetch error:', err.message);
@@ -64,13 +64,6 @@ router.post('/', authenticateAdmin, async (req, res) => {
     }
 
     const isPublished = Boolean(structure?.content?.is_published);
-    memoryStore[name] = {
-        _id: memoryStore[name]?._id || `mem_${Date.now()}`,
-        name,
-        structure,
-        is_published: isPublished,
-        updated_at: new Date()
-    };
 
     try {
         const connected = await ensureMongoConnected();
@@ -99,6 +92,13 @@ router.post('/', authenticateAdmin, async (req, res) => {
             return res.json(blueprint);
         }
 
+        memoryStore[name] = {
+            _id: memoryStore[name]?._id || `mem_${Date.now()}`,
+            name,
+            structure,
+            is_published: isPublished,
+            updated_at: new Date()
+        };
         console.warn('[Blueprints] MongoDB not connected; saved to memory only');
         return res.json({ ...memoryStore[name], warning: 'MongoDB disconnected; saved in memory only' });
     } catch (err) {
@@ -121,7 +121,6 @@ router.post('/publish/:id', authenticateAdmin, async (req, res) => {
                 return res.status(404).json({ error: 'Blueprint not found' });
             }
 
-            await Blueprint.updateMany({}, { is_published: false });
             const nextStructure = target.structure && typeof target.structure === 'object'
                 ? {
                     ...target.structure,
@@ -132,11 +131,13 @@ router.post('/publish/:id', authenticateAdmin, async (req, res) => {
                 }
                 : target.structure;
 
+            // Publish the target FIRST so a partial failure never leaves zero blueprints published
             const blueprint = await Blueprint.findByIdAndUpdate(
                 id,
                 { is_published: true, structure: nextStructure, updated_at: Date.now() },
                 { new: true }
             );
+            await Blueprint.updateMany({ _id: { $ne: id } }, { is_published: false });
 
             try {
                 await new History({

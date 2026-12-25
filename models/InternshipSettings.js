@@ -16,6 +16,7 @@ const InternshipSettingsSchema = new mongoose.Schema({
         default: 'https://images.unsplash.com/photo-1522071820081-009f0129c71c?auto=format&fit=crop&w=1200&q=80'
     },
     lastSyncAt: { type: Date, default: null },
+    syncStartedAt: { type: Date, default: null },
     nextSyncAt: { type: Date, default: null },
     lastSyncStatus: {
         type: String,
